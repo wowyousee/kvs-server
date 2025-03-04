@@ -3,7 +3,11 @@ use std::sync::{Arc, Mutex};
 use warp::{Filter, Rejection, Reply};
 use serde::{Deserialize, Serialize};
 use warp::ws::{Ws, Message};
+use warp::http::{Method, StatusCode};
 use futures::{SinkExt, StreamExt};
+use std::net::SocketAddr;
+use chrono::Local;
+
 
 #[derive(Debug, Deserialize)]
 struct CreateChannelRequest {
@@ -22,19 +26,31 @@ struct ChannelState {
 
 #[tokio::main]
 async fn main() {
-    println!("🚀 Starting WebRTC signaling server on 127.0.0.1:18080");
+    println!("🚀 Starting WebRTC signaling server on 127.0.0.1:3030");
     println!("💡 Debug mode activated");
     
     let state = ChannelState {
         channels: Arc::new(Mutex::new(HashMap::new())),
     };
 
+    // 全局请求日志
+    let log = warp::log::custom(|info| {
+        println!(
+            "[{}] {} {} -> {}",
+            chrono::Local::now().format("%T%.3f"),
+            info.method(),
+            info.path(),
+            info.status()
+        );
+    });
+
     // HTTP路由：创建频道
     let create_channel = warp::path!("create_channel")
         .and(warp::post())
         .and(with_state(state.clone()))
         .and(warp::body::json())
-        .and_then(create_channel_handler);
+        .and_then(create_channel_handler)
+        .with(warp::reply::with::header("version", "1.0"));
 
     // WebSocket路由
     let ws_route = warp::path("ws")
@@ -48,35 +64,31 @@ async fn main() {
             })
         });
 
-    // 定义通配路由
-    let fallback = warp::any()
-    .and(warp::body::bytes())
-    .then(fallback_handler);
+    // 处理未匹配的请求
+    // let not_found = warp::any()
+    //     .map(|| {
+    //         let msg = "❌ Route not found";
+    //         warp::reply::with_status(msg, StatusCode::NOT_FOUND)
+    //     });
+    use warp::Reply;
 
-    // 组合所有路由
+    let not_found = warp::any().and_then(|| async move { 
+        Err::<Box<dyn Reply>, warp::Rejection>(warp::reject::not_found()) 
+    });
+
+    // 组合路由并添加跨域支持
     let routes = create_channel
         .or(ws_route)
-        .or(fallback)
+        .or(not_found)
+        .recover(handle_rejection) // 错误恢复处理
+        .with(log)
         .with(warp::cors()
-        .allow_any_origin()
-        .allow_headers(vec!["*"]) // 允许所有请求头
-        .allow_methods(vec!["POST", "GET", "OPTIONS", "PUT", "DELETE", "PATCH"])); // 允许所有常见方法
+            .allow_any_origin()
+            .allow_headers(vec!["content-type"])
+            .allow_methods(vec![Method::POST]));
+
     warp::serve(routes).run(([172, 17, 0, 4], 18080)).await;
 }
-
-
-// 通配处理函数
-async fn fallback_handler(body: warp::hyper::body::Bytes) -> impl Reply {
-    // 打印接收到的数据
-    if let Ok(data_str) = std::str::from_utf8(&body) {
-        println!("Received data in fallback: {}", data_str);
-    } else {
-        println!("Received non - UTF8 data in fallback");
-    }
-
-    warp::reply::with_status("This is a fallback response for all other paths", warp::http::StatusCode::NOT_FOUND)
-}
-
 
 fn with_state(state: ChannelState) -> impl Filter<Extract = (ChannelState,), Error = std::convert::Infallible> + Clone {
     warp::any().map(move || state.clone())
@@ -119,6 +131,24 @@ async fn create_channel_handler(
             warp::http::StatusCode::OK,
         ))
     }
+}
+
+// 新增的错误处理函数
+async fn handle_rejection(err: Rejection) -> Result<impl Reply, std::convert::Infallible> {
+    let (code, message) = if err.is_not_found() {
+        (StatusCode::NOT_FOUND, "Path not found")
+    } else if let Some(e) = err.find::<warp::filters::body::BodyDeserializeError>() {
+        eprintln!("💥 Invalid request body: {}", e);
+        (StatusCode::BAD_REQUEST, "Invalid request body")
+    } else if let Some(e) = err.find::<warp::reject::MethodNotAllowed>() {
+        eprintln!("🚫 Method not allowed: {}", e);
+        (StatusCode::METHOD_NOT_ALLOWED, "HTTP method not allowed")
+    } else {
+        eprintln!("🔥 Unhandled rejection: {:?}", err);
+        (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
+    };
+
+    Ok(warp::reply::with_status(message, code))
 }
 
 async fn handle_websocket(websocket: warp::ws::WebSocket) {
