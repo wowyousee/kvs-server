@@ -629,6 +629,7 @@ dependencies = [
 name = "kvs-server"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "chrono",
  "futures",
  "serde",

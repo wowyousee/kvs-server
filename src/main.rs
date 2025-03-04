@@ -5,8 +5,7 @@ use serde::{Deserialize, Serialize};
 use warp::ws::{Ws, Message};
 use warp::http::{Method, StatusCode};
 use futures::{SinkExt, StreamExt};
-use std::net::SocketAddr;
-use chrono::Local;
+use bytes;
 
 
 #[derive(Debug, Deserialize)]
@@ -17,6 +16,16 @@ struct CreateChannelRequest {
 #[derive(Debug, Serialize)]
 struct CreateChannelResponse {
     message: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct DescribeSignalingChannelRequest {
+    channelname: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateSignalingChannelRequest {
+    channelname: String,
 }
 
 #[derive(Clone, Debug)]
@@ -64,6 +73,37 @@ async fn main() {
             })
         });
 
+    // 修改后的log_request_body filter
+    fn log_request_body() -> impl Filter<Extract = (), Error = Rejection> + Clone {
+        warp::body::bytes()
+            .and_then(|bytes: bytes::Bytes| async move {
+                if !bytes.is_empty() {
+                    match std::str::from_utf8(&bytes) {
+                        Ok(body) => println!("📄 Raw request body: {}", body),
+                        Err(_) => println!("📄 Raw request body (binary): {:?}", bytes),
+                    }
+                }
+                Ok::<(), Rejection>(())
+            })
+            .untuple_one()
+    }
+
+    // 新增路由：描述信令频道
+    let describe_channel = warp::path!("describeSignalingChannel")
+        .and(warp::post())
+        .and(with_state(state.clone()))
+        .and(log_request_body())  // 添加日志filter
+        .and(warp::body::json())
+        .and_then(describe_channel_handler);
+
+    // 新增路由：创建信令频道
+    let create_signaling_channel = warp::path!("createSignalingChannel")
+        .and(warp::post())
+        .and(with_state(state.clone()))
+        .and(log_request_body())  // 添加日志filter
+        .and(warp::body::json())
+        .and_then(create_signaling_channel_handler);
+
     // 处理未匹配的请求
     // let not_found = warp::any()
     //     .map(|| {
@@ -79,6 +119,8 @@ async fn main() {
     // 组合路由并添加跨域支持
     let routes = create_channel
         .or(ws_route)
+        .or(describe_channel)
+        .or(create_signaling_channel)
         .or(not_found)
         .recover(handle_rejection) // 错误恢复处理
         .with(log)
@@ -172,4 +214,38 @@ async fn handle_websocket(websocket: warp::ws::WebSocket) {
     }
     
     println!("🔴 WebSocket connection closed");
+}
+
+// 新增handler：描述信令频道
+async fn describe_channel_handler(
+    state: ChannelState,
+    req: DescribeSignalingChannelRequest,
+) -> Result<impl Reply, Rejection> {
+    println!("📥 Received describe channel request for: {}", req.channelname);
+    println!("📄 Request body: {:?}", req);
+
+    // 这里可以添加实际的业务逻辑
+    Ok(warp::reply::with_status(
+        warp::reply::json(&CreateChannelResponse {
+            message: format!("Describe channel '{}'", req.channelname),
+        }),
+        warp::http::StatusCode::OK,
+    ))
+}
+
+// 新增handler：创建信令频道
+async fn create_signaling_channel_handler(
+    state: ChannelState,
+    req: CreateSignalingChannelRequest,
+) -> Result<impl Reply, Rejection> {
+    println!("📥 Received create signaling channel request for: {}", req.channelname);
+    println!("📄 Request body: {:?}", req);
+
+    // 这里可以添加实际的业务逻辑
+    Ok(warp::reply::with_status(
+        warp::reply::json(&CreateChannelResponse {
+            message: format!("Signaling channel '{}' created", req.channelname),
+        }),
+        warp::http::StatusCode::OK,
+    ))
 }
