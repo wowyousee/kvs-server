@@ -18,6 +18,7 @@ struct CreateChannelRequest {
 
 #[derive(Debug, Serialize)]
 struct CreateChannelResponse {
+    #[serde(rename = "Message")]
     message: String,
 }
 
@@ -51,6 +52,7 @@ struct ChannelInfo {
     creation_time: f64,
     #[serde(rename = "SingleMasterConfiguration")]
     single_master_config: SingleMasterConfig,
+    #[serde(rename = "Version")]
     version: String,
 }
 
@@ -76,12 +78,15 @@ struct GetSignalingChannelEndpointRequest {
 
 #[derive(Debug, Deserialize)]
 struct EndpointConfig {
+    #[serde(rename = "Protocols")]
     protocols: Vec<String>,
+    #[serde(rename = "Role")]
     role: String,
 }
 
 #[derive(Debug, Serialize)]
 struct ResourceEndpoint {
+    #[serde(rename = "Protocol")]
     protocol: String,
     #[serde(rename = "ResourceEndpoint")]
     endpoint: String,
@@ -99,14 +104,19 @@ struct GetIceServerConfigRequest {
     channel_arn: String,
     #[serde(rename = "ClientId")]
     client_id: String,
+    #[serde(rename = "Service")]
     service: String,
 }
 
 #[derive(Debug, Serialize)]
 struct IceServer {
+    #[serde(rename = "Password")]
     password: String,
+    #[serde(rename = "Ttl")]
     ttl: u32,
+    #[serde(rename = "Uris")]
     uris: Vec<String>,
+    #[serde(rename = "Username")]
     username: String,
 }
 
@@ -138,7 +148,7 @@ impl warp::reject::Reject for BodyDeserializeError {}
 
 #[tokio::main]
 async fn main() {
-    println!("🚀 Starting WebRTC signaling server on 127.0.0.1:3030");
+    println!("🚀 Starting WebRTC signaling server on 127.0.0.1:18080");
     println!("💡 Debug mode activated");
     
     let state = ChannelState {
@@ -148,7 +158,7 @@ async fn main() {
     // 全局请求日志
     let log = warp::log::custom(|info| {
         println!(
-            "[{}] {} {} ->->-> {}",
+            "[{}] {} {} ->->-> {}\n",
             chrono::Local::now().format("%T%.3f"),
             info.method(),
             info.path(),
@@ -156,23 +166,15 @@ async fn main() {
         );
     });
 
-    // HTTP路由：创建频道
-    let create_channel = warp::path!("create_channel")
-        .and(warp::post())
-        .and(with_state(state.clone()))
-        .and(warp::body::json())
-        .and_then(create_channel_handler)
-        .with(warp::reply::with::header("version", "1.0"));
-
     // WebSocket路由
     let ws_route = warp::path::end()
         .and(warp::ws())
         .and(with_state(state.clone()))
-        .map(|ws: Ws, _state: ChannelState| {
+        .map(|ws: Ws, state: ChannelState| {
             println!("🔌 New WebSocket connection attempt");
             ws.on_upgrade(move |websocket| async move {
                 println!("⭐ WebSocket connection upgraded");
-                handle_websocket(websocket).await;
+                handle_websocket(websocket, state).await;
             })
         });
 
@@ -199,8 +201,16 @@ async fn main() {
 
     // 修改全局日志路由
     let log_all_requests = warp::any()
-        .and(log_request_body())
-        .map(|| warp::reply());
+        .and(warp::body::bytes())
+        .map(|bytes: Bytes| {
+            if !bytes.is_empty() {
+                match std::str::from_utf8(&bytes) {
+                    Ok(body) => println!("📄 Raw request body: {}", body),
+                    Err(_) => println!("�� Raw request body (binary): {:?}", bytes),
+                }
+            }
+            warp::reply()
+        });
 
     // 修改create_signaling_channel路由
     let create_signaling_channel = warp::path!("createSignalingChannel")
@@ -229,25 +239,27 @@ async fn main() {
     //     });
     use warp::Reply;
 
-    let not_found = warp::any().and_then(|| async move { 
-        Err::<Box<dyn Reply>, warp::Rejection>(warp::reject::not_found()) 
-    });
+    let not_found = warp::any()
+        .and_then(|| async {
+            Err::<Box<dyn Reply>, _>(warp::reject::not_found())
+        });
 
     // 修改路由组合顺序
-    let routes = log_all_requests  // 先处理全局日志
-        .or(create_channel)
-        .or(ws_route)
-        .or(describe_channel)
-        .or(create_signaling_channel)
-        .or(get_endpoint)
-        .or(get_ice_config)
-        .or(not_found)
-        .recover(handle_rejection)
+    let routes = warp::any()
+        .and(
+            ws_route
+                .or(describe_channel)
+                .or(create_signaling_channel)
+                .or(get_endpoint)
+                .or(get_ice_config)
+                .or(not_found)
+        )
         .with(log)
         .with(warp::cors()
             .allow_any_origin()
             .allow_headers(vec!["content-type"])
-            .allow_methods(vec![Method::POST]));
+            .allow_methods(vec![Method::GET, Method::POST]))
+        .recover(handle_rejection);
 
     warp::serve(routes).run(([172, 17, 0, 4], 18080)).await;
 }
@@ -312,7 +324,7 @@ async fn handle_rejection(err: Rejection) -> Result<impl Reply, std::convert::In
     Ok(warp::reply::with_status(message, code))
 }
 
-async fn handle_websocket(websocket: warp::ws::WebSocket) {
+async fn handle_websocket(websocket: warp::ws::WebSocket, state: ChannelState) {
     println!("🌐 WebSocket connection established");
     let (mut tx, mut rx) = websocket.split();
     
