@@ -15,7 +15,6 @@ use serde_json::json;
 struct CreateChannelRequest {
     ChannelName: String,
 }
-
 #[derive(Debug, Serialize)]
 struct CreateChannelResponse {
     #[serde(rename = "Message")]
@@ -126,9 +125,31 @@ struct GetIceServerConfigResponse {
     ice_servers: Vec<IceServer>,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct SignalingMessage {
+    messagePayload: String,
+    messageType: String,  // ICE_CANDIDATE, SDP_OFFER, SDP_ANSWER
+    #[serde(skip_serializing_if = "Option::is_none")]
+    senderClientId: Option<String>,
+}
+
+#[derive(Debug)]
+struct ClientInfo {
+    client_id: String,
+    client_type: ClientType,
+    sender: Option<futures::channel::mpsc::UnboundedSender<Message>>,
+}
+
+#[derive(Debug, PartialEq)]
+enum ClientType {
+    ProducerMaster,
+    ConsumerViewer,
+}
+
 #[derive(Clone, Debug)]
 struct ChannelState {
     channels: Arc<Mutex<HashMap<String, bool>>>,
+    clients: Arc<Mutex<HashMap<String, ClientInfo>>>,  // 新增：存储客户端信息
 }
 
 #[derive(Debug)]
@@ -153,6 +174,7 @@ async fn main() {
     
     let state = ChannelState {
         channels: Arc::new(Mutex::new(HashMap::new())),
+        clients: Arc::new(Mutex::new(HashMap::new())),
     };
 
     // 全局请求日志
@@ -169,12 +191,13 @@ async fn main() {
     // WebSocket路由
     let ws_route = warp::path::end()
         .and(warp::ws())
+        .and(warp::header::<String>("host"))  // 获取 host 头
         .and(with_state(state.clone()))
-        .map(|ws: Ws, state: ChannelState| {
+        .map(|ws: Ws, host: String, state: ChannelState| {
             println!("🔌 New WebSocket connection attempt");
             ws.on_upgrade(move |websocket| async move {
                 println!("⭐ WebSocket connection upgraded");
-                handle_websocket(websocket, state).await;
+                handle_websocket(websocket, host, state).await;
             })
         });
 
@@ -206,7 +229,7 @@ async fn main() {
             if !bytes.is_empty() {
                 match std::str::from_utf8(&bytes) {
                     Ok(body) => println!("📄 Raw request body: {}", body),
-                    Err(_) => println!("�� Raw request body (binary): {:?}", bytes),
+                    Err(_) => println!("📄 Raw request body (binary): {:?}", bytes),
                 }
             }
             warp::reply()
@@ -324,27 +347,104 @@ async fn handle_rejection(err: Rejection) -> Result<impl Reply, std::convert::In
     Ok(warp::reply::with_status(message, code))
 }
 
-async fn handle_websocket(websocket: warp::ws::WebSocket, state: ChannelState) {
+async fn handle_websocket(
+    websocket: warp::ws::WebSocket,
+    host: String,
+    state: ChannelState
+) {
     println!("🌐 WebSocket connection established");
     let (mut tx, mut rx) = websocket.split();
     
-    while let Some(result) = rx.next().await {
-        match result {
-            Ok(msg) => {
-                if let Ok(text) = msg.to_str() {
-                    println!("📩 Received message: {}", text);
-                    // 示例：回声消息
-                    let _ = tx.send(Message::text(format!("Echo: {}", text))).await;
+    // 修改获取 client_id 的方式
+    let client_id = {
+        if let Some(pos) = host.find("ClientId=") {
+            let id = &host[pos + "ClientId=".len()..];
+            (id.to_string(), ClientType::ConsumerViewer)
+        } else {
+            ("ProducerMaster".to_string(), ClientType::ProducerMaster)
+        }
+    };
+
+    // 克隆 client_id.0 用于日志
+    let client_id_str = client_id.0.clone();
+    
+    // 创建消息通道
+    let (client_tx, mut client_rx) = futures::channel::mpsc::unbounded();
+    
+    // 存储客户端信息
+    {
+        let mut clients = state.clients.lock().unwrap();
+        clients.insert(client_id.0.clone(), ClientInfo {
+            client_id: client_id.0.clone(),
+            client_type: client_id.1,
+            sender: Some(client_tx),
+        });
+    }
+    
+    // 处理接收消息
+    let receive_task = async move {
+        while let Some(result) = rx.next().await {
+            match result {
+                Ok(msg) => {
+                    if let Ok(text) = msg.to_str() {
+                        println!("📩 Received message from {}: {}", client_id.0, text);
+                        if let Ok(signaling_msg) = serde_json::from_str::<SignalingMessage>(text) {
+                            handle_signaling_message(&state, &client_id.0, signaling_msg).await;
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("❌ WebSocket error: {}", e);
+                    break;
                 }
             }
-            Err(e) => {
-                eprintln!("❌ WebSocket error: {}", e);
+        }
+        
+        // 连接关闭时清理
+        let mut clients = state.clients.lock().unwrap();
+        clients.remove(&client_id.0);
+    };
+    
+    // 处理发送消息
+    let send_task = async move {
+        while let Some(msg) = client_rx.next().await {
+            if let Err(e) = tx.send(msg).await {
+                eprintln!("❌ Failed to send message: {}", e);
                 break;
             }
         }
+    };
+    
+    // 同时运行接收和发送任务
+    tokio::select! {
+        _ = receive_task => (),
+        _ = send_task => (),
     }
     
-    println!("🔴 WebSocket connection closed");
+    println!("🔴 WebSocket connection closed: {}", client_id_str);
+}
+
+async fn handle_signaling_message(state: &ChannelState, sender_id: &str, msg: SignalingMessage) {
+    let clients = state.clients.lock().unwrap();
+    
+    // 根据消息类型和发送者类型决定转发目标
+    let target_type = match clients.get(sender_id).map(|c| &c.client_type) {
+        Some(ClientType::ProducerMaster) => ClientType::ConsumerViewer,
+        Some(ClientType::ConsumerViewer) => ClientType::ProducerMaster,
+        None => return,
+    };
+    
+    // 查找目标客户端并转发消息
+    for client in clients.values() {
+        if client.client_type == target_type {
+            if let Some(sender) = &client.sender {
+                if let Ok(json) = serde_json::to_string(&msg) {
+                    println!("📤 Forwarding message to client: {}", client.client_id);
+                    let _ = sender.unbounded_send(Message::text(json));
+                }
+            }
+        }
+    }
 }
 
 // 新增handler：描述信令频道
@@ -425,24 +525,14 @@ async fn get_ice_server_config_handler(
     let response = GetIceServerConfigResponse {
         ice_servers: vec![
             IceServer {
-                password: "sJTbSxAY4Ghpzx+5EA2ixmQDKN95JmEiUF0G7ANk6Fw=".to_string(),
+                password: "bWV0YXJ0Yw==".to_string(),
                 ttl: 300,
                 uris: vec![
-                    "turn:3-85-59-151.t-99577840.kinesisvideo.us-east-1.amazonaws.com:443?transport=udp".to_string(),
-                    "turns:3-85-59-151.t-99577840.kinesisvideo.us-east-1.amazonaws.com:443?transport=udp".to_string(),
-                    "turns:3-85-59-151.t-99577840.kinesisvideo.us-east-1.amazonaws.com:443?transport=tcp".to_string(),
+                    "turn:118.89.125.49:3478?transport=udp".to_string(),
+                    "turns:118.89.125.49:3478?transport=udp".to_string(),
+                    "turns:118.89.125.49:3478?transport=tcp".to_string(),
                 ],
-                username: "1741078765:djE6YXJuOmF3czpraW5lc2lzdmlkZW86dXMtZWFzdC0xOjgzNDk5OTY0MTQ4ODpjaGFubmVsL2NoYW5uZWw2LzE3NDEwNzg0NjExMDM=".to_string(),
-            },
-            IceServer {
-                password: "Kc0sTUrR4e20440bLVHrCvWb/gdF6LhIR/kqRE8FR6I=".to_string(),
-                ttl: 300,
-                uris: vec![
-                    "turn:34-203-232-234.t-99577840.kinesisvideo.us-east-1.amazonaws.com:443?transport=udp".to_string(),
-                    "turns:34-203-232-234.t-99577840.kinesisvideo.us-east-1.amazonaws.com:443?transport=udp".to_string(),
-                    "turns:34-203-232-234.t-99577840.kinesisvideo.us-east-1.amazonaws.com:443?transport=tcp".to_string(),
-                ],
-                username: "1741078765:djE6YXJuOmF3czpraW5lc2lzdmlkZW86dXMtZWFzdC0xOjgzNDk5OTY0MTQ4ODpjaGFubmVsL2NoYW5uZWw2LzE3NDEwNzg0NjExMDM=".to_string(),
+                username: "bWV0YXJ0Yw==".to_string(),
             },
         ],
     };
