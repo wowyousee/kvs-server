@@ -107,7 +107,7 @@ struct GetIceServerConfigRequest {
     service: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct IceServer {
     #[serde(rename = "Password")]
     password: String,
@@ -123,6 +123,18 @@ struct IceServer {
 struct GetIceServerConfigResponse {
     #[serde(rename = "IceServerList")]
     ice_servers: Vec<IceServer>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct IncomingSignalingMessage {
+    action: String,  // ICE_CANDIDATE, SDP_OFFER, SDP_ANSWER
+    #[serde(rename = "RecipientClientId")]
+    recipient_client_id: String,
+    #[serde(rename = "MessagePayload")]
+    message_payload: String,
+    #[serde(rename = "IceServerList")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ice_servers: Option<Vec<IceServer>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -388,7 +400,13 @@ async fn handle_websocket(
                 Ok(msg) => {
                     if let Ok(text) = msg.to_str() {
                         println!("📩 Received message from {}: {}", client_id.0, text);
-                        if let Ok(signaling_msg) = serde_json::from_str::<SignalingMessage>(text) {
+                        if let Ok(incoming_msg) = serde_json::from_str::<IncomingSignalingMessage>(text) {
+                            // 转换消息格式
+                            let signaling_msg = SignalingMessage {
+                                messagePayload: incoming_msg.message_payload,
+                                messageType: incoming_msg.action,
+                                senderClientId: Some(client_id.0.clone()),  // 使用当前连接的 client_id
+                            };
                             handle_signaling_message(&state, &client_id.0, signaling_msg).await;
                         }
                     }
