@@ -9,7 +9,20 @@ use bytes;
 use bytes::Bytes;
 use serde_json;
 use serde_json::json;
+use tokio::sync::mpsc;
+use tokio::net::TcpListener;
+use tokio_rustls::TlsAcceptor;
+use rustls::{ServerConfig, Certificate, PrivateKey};
+use rustls_pemfile::{certs, pkcs8_private_keys};
+use std::fs::File;
+use std::io::BufReader;
+use tokio_stream::wrappers::TcpListenerStream;
+use futures::TryStreamExt;
 
+// 在文件顶部添加颜色常量
+const COLOR_SEND: &str = "\x1b[32m";    // 绿色表示发送的消息
+const COLOR_FORWARD: &str = "\x1b[33m"; // 黄色表示转发的消息
+const COLOR_RESET: &str = "\x1b[0m";
 
 #[derive(Debug, Deserialize)]
 struct CreateChannelRequest {
@@ -149,10 +162,10 @@ struct SignalingMessage {
 struct ClientInfo {
     client_id: String,
     client_type: ClientType,
-    sender: Option<futures::channel::mpsc::UnboundedSender<Message>>,
+    sender: Option<mpsc::UnboundedSender<Message>>,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 enum ClientType {
     ProducerMaster,
     ConsumerViewer,
@@ -179,8 +192,31 @@ struct BodyDeserializeError;
 
 impl warp::reject::Reject for BodyDeserializeError {}
 
+// 新增函数：加载TLS配置
+async fn load_tls_config() -> Result<ServerConfig, Box<dyn std::error::Error>> {
+    let cert_file = File::open("cert.pem")?;
+    let key_file = File::open("key.pem")?;
+    
+    // 直接使用?操作符获取证书链
+    let cert_chain = certs(&mut BufReader::new(cert_file))?
+        .into_iter()
+        .map(Certificate)
+        .collect::<Vec<_>>();
+
+    // 直接使用?操作符获取私钥
+    let mut keys = pkcs8_private_keys(&mut BufReader::new(key_file))?;
+    let key = PrivateKey(keys.remove(0));
+
+    let config = ServerConfig::builder()
+        .with_safe_defaults()
+        .with_no_client_auth()
+        .with_single_cert(cert_chain, key)?;
+
+    Ok(config)
+}
+
 #[tokio::main]
-async fn main() {
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("🚀 Starting WebRTC signaling server on 127.0.0.1:18080");
     println!("💡 Debug mode activated");
     
@@ -296,7 +332,77 @@ async fn main() {
             .allow_methods(vec![Method::GET, Method::POST]))
         .recover(handle_rejection);
 
-    warp::serve(routes).run(([172, 17, 0, 4], 18080)).await;
+    // 加载TLS配置
+    let tls_config = load_tls_config().await?;
+    
+    // 创建HTTP和HTTPS监听器
+    let tls_acceptor = TlsAcceptor::from(Arc::new(tls_config));
+
+    // 克隆路由
+    let http_routes = routes.clone();
+    let https_routes = routes;
+
+    // 启动HTTP服务器
+    tokio::spawn(async move {
+        let listener = TcpListener::bind("172.17.0.4:18080").await.unwrap();
+        warp::serve(http_routes)
+            .run_incoming(TcpListenerStream::new(listener))
+            .await;
+    });
+
+    // 修改HTTPS服务器启动代码
+    tokio::spawn(async move {
+        let bind_result = TcpListener::bind("172.17.0.4:18443").await;
+        let listener = match bind_result {
+            Ok(l) => {
+                println!("🔒 HTTPS server bound to 18443");
+                l
+            }
+            Err(e) => {
+                eprintln!("🔥 Failed to bind HTTPS server: {}", e);
+                return;
+            }
+        };
+
+        let tls_acceptor = Arc::new(tls_acceptor);
+        
+        // 创建可持续处理的连接流
+        let incoming = TcpListenerStream::new(listener)
+            .inspect_ok(|_| println!("🔑 New TCP connection"))
+            .map_ok(move |stream| {
+                let acceptor = Arc::clone(&tls_acceptor);
+                async move {
+                    acceptor.accept(stream).await
+                        .map_err(|e| {
+                            eprintln!("🔐 TLS handshake failed: {}", e);
+                            e
+                        })
+                }
+            })
+            .try_filter_map(|fut| async {
+                match fut.await {
+                    Ok(stream) => {
+                        println!("🔓 TLS connection established");
+                        Ok(Some(stream))
+                    },
+                    Err(e) => {
+                        // 记录错误但继续处理后续连接
+                        eprintln!("⚠️  Connection error: {}", e);
+                        Ok(None)
+                    }
+                }
+            });
+
+        // 运行服务（自动持续处理新连接）
+        warp::serve(https_routes)
+            .run_incoming(incoming)
+            .await;
+        
+        eprintln!("💥 HTTPS server stopped unexpectedly");
+    });
+
+    println!("🚀 Server running on http://0.0.0.0:18080 and https://0.0.0.0:18443");
+    futures::future::pending().await
 }
 
 fn with_state(state: ChannelState) -> impl Filter<Extract = (ChannelState,), Error = std::convert::Infallible> + Clone {
@@ -362,12 +468,12 @@ async fn handle_rejection(err: Rejection) -> Result<impl Reply, std::convert::In
 async fn handle_websocket(
     websocket: warp::ws::WebSocket,
     host: String,
-    state: ChannelState
+    state: ChannelState,
 ) {
     println!("🌐 WebSocket connection established");
     let (mut tx, mut rx) = websocket.split();
-    
-    // 修改获取 client_id 的方式
+
+    // 获取 client_id
     let client_id = {
         if let Some(pos) = host.find("ClientId=") {
             let id = &host[pos + "ClientId=".len()..];
@@ -377,22 +483,25 @@ async fn handle_websocket(
         }
     };
 
-    // 克隆 client_id.0 用于日志
-    let client_id_str = client_id.0.clone();
-    
+    // 克隆 client_id 用于连接关闭时的日志
+    let client_id_for_close = client_id.0.clone();
+
     // 创建消息通道
-    let (client_tx, mut client_rx) = futures::channel::mpsc::unbounded();
-    
+    let (client_tx, mut client_rx) = mpsc::unbounded_channel();
+
     // 存储客户端信息
     {
         let mut clients = state.clients.lock().unwrap();
-        clients.insert(client_id.0.clone(), ClientInfo {
-            client_id: client_id.0.clone(),
-            client_type: client_id.1,
-            sender: Some(client_tx),
-        });
+        clients.insert(
+            client_id.0.clone(),
+            ClientInfo {
+                client_id: client_id.0.clone(),
+                client_type: client_id.1,
+                sender: Some(client_tx),
+            },
+        );
     }
-    
+
     // 处理接收消息
     let receive_task = async move {
         while let Some(result) = rx.next().await {
@@ -403,10 +512,21 @@ async fn handle_websocket(
                         if let Ok(incoming_msg) = serde_json::from_str::<IncomingSignalingMessage>(text) {
                             // 转换消息格式
                             let signaling_msg = SignalingMessage {
-                                messagePayload: incoming_msg.message_payload,
-                                messageType: incoming_msg.action,
-                                senderClientId: Some(client_id.0.clone()),  // 使用当前连接的 client_id
+                                messagePayload: incoming_msg.message_payload.clone(),
+                                messageType: incoming_msg.action.clone(),
+                                senderClientId: Some(client_id.0.clone()),
                             };
+
+                            // 添加彩色打印
+                            println!(
+                                "{}🟢 Converted message from {}: {}{}",
+                                COLOR_SEND,
+                                client_id.0,
+                                serde_json::to_string_pretty(&signaling_msg).unwrap(),
+                                COLOR_RESET
+                            );
+
+                            // 处理消息
                             handle_signaling_message(&state, &client_id.0, signaling_msg).await;
                         }
                     }
@@ -417,49 +537,81 @@ async fn handle_websocket(
                 }
             }
         }
-        
+
         // 连接关闭时清理
         let mut clients = state.clients.lock().unwrap();
-        clients.remove(&client_id.0);
+        if let Some(client) = clients.remove(&client_id.0) {
+            if let Some(sender) = client.sender {
+                // 发送关闭帧
+                let _ = sender.send(Message::close());
+            }
+        }
     };
-    
+
     // 处理发送消息
     let send_task = async move {
-        while let Some(msg) = client_rx.next().await {
+        while let Some(msg) = client_rx.recv().await {
             if let Err(e) = tx.send(msg).await {
                 eprintln!("❌ Failed to send message: {}", e);
                 break;
             }
         }
     };
-    
+
     // 同时运行接收和发送任务
     tokio::select! {
         _ = receive_task => (),
         _ = send_task => (),
     }
-    
-    println!("🔴 WebSocket connection closed: {}", client_id_str);
+
+    println!("🔴 WebSocket connection closed: {}", client_id_for_close);
 }
 
 async fn handle_signaling_message(state: &ChannelState, sender_id: &str, msg: SignalingMessage) {
-    let clients = state.clients.lock().unwrap();
-    
-    // 根据消息类型和发送者类型决定转发目标
-    let target_type = match clients.get(sender_id).map(|c| &c.client_type) {
-        Some(ClientType::ProducerMaster) => ClientType::ConsumerViewer,
-        Some(ClientType::ConsumerViewer) => ClientType::ProducerMaster,
-        None => return,
+    // 获取发送者客户端类型
+    let sender_type = {
+        let clients = state.clients.lock().unwrap();
+        clients.get(sender_id)
+            .map(|c| c.client_type.clone())
+            .unwrap_or(ClientType::ProducerMaster)
     };
-    
-    // 查找目标客户端并转发消息
-    for client in clients.values() {
-        if client.client_type == target_type {
-            if let Some(sender) = &client.sender {
-                if let Ok(json) = serde_json::to_string(&msg) {
-                    println!("📤 Forwarding message to client: {}", client.client_id);
-                    let _ = sender.unbounded_send(Message::text(json));
+
+    // 获取目标客户端列表的快照（排除发送者自己）
+    let target_clients = {
+        let clients = state.clients.lock().unwrap();
+        clients
+            .iter()
+            .filter_map(|(client_id, client)| {
+                // 只转发给不同类型的客户端且不是自己
+                if client.client_type != sender_type && client_id != sender_id {
+                    client.sender.as_ref().map(|sender| (client_id.clone(), sender.clone()))
+                } else {
+                    None
                 }
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // 转发消息（创建消息的克隆以避免重复使用）
+    for (client_id, sender) in target_clients {
+        let msg_clone = SignalingMessage {
+            messagePayload: msg.messagePayload.clone(),
+            messageType: msg.messageType.clone(),
+            senderClientId: msg.senderClientId.clone(),
+        };
+        
+        // 添加转发消息的彩色打印
+        if let Ok(json) = serde_json::to_string(&msg_clone) {
+            println!(
+                "{}🟡 Forwarding to {}: {}{}",
+                COLOR_FORWARD,
+                client_id,
+                json,
+                COLOR_RESET
+            );
+            
+            if let Err(e) = sender.send(Message::text(json)) {
+                eprintln!("❌ Failed to send message to {}: {}", client_id, e);
             }
         }
     }
@@ -517,8 +669,8 @@ async fn create_signaling_channel_handler(
 }
 
 async fn get_signaling_channel_endpoint_handler(
-    state: ChannelState,
-    req: GetSignalingChannelEndpointRequest,
+    _state: ChannelState,
+    _req: GetSignalingChannelEndpointRequest,
 ) -> Result<impl Reply, Rejection> {
     let response = GetSignalingChannelEndpointResponse {
         endpoints: vec![
@@ -537,8 +689,8 @@ async fn get_signaling_channel_endpoint_handler(
 }
 
 async fn get_ice_server_config_handler(
-    state: ChannelState,
-    req: GetIceServerConfigRequest,
+    _state: ChannelState,
+    _req: GetIceServerConfigRequest,
 ) -> Result<impl Reply, Rejection> {
     let response = GetIceServerConfigResponse {
         ice_servers: vec![
