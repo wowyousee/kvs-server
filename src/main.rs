@@ -249,39 +249,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             })
         });
 
-    // 修改log_request_body filter
-    fn log_request_body() -> impl Filter<Extract = (), Error = Rejection> + Clone {
-        warp::body::bytes()
-            .map(|bytes: Bytes| {
-                if !bytes.is_empty() {
-                    match std::str::from_utf8(&bytes) {
-                        Ok(body) => println!("📄 Raw request body: {}", body),
-                        Err(_) => println!("📄 Raw request body (binary): {:?}", bytes),
-                    }
-                }
-            })
-            .untuple_one()
-    }
-
     // 修改describe_channel路由
     let describe_channel = warp::path!("describeSignalingChannel")
         .and(warp::post())
         .and(with_state(state.clone()))
         .and(warp::body::json())  // 直接使用warp::body::json()
         .and_then(describe_channel_handler);
-
-    // 修改全局日志路由
-    let log_all_requests = warp::any()
-        .and(warp::body::bytes())
-        .map(|bytes: Bytes| {
-            if !bytes.is_empty() {
-                match std::str::from_utf8(&bytes) {
-                    Ok(body) => println!("📄 Raw request body: {}", body),
-                    Err(_) => println!("📄 Raw request body (binary): {:?}", bytes),
-                }
-            }
-            warp::reply()
-        });
 
     // 修改create_signaling_channel路由
     let create_signaling_channel = warp::path!("createSignalingChannel")
@@ -302,12 +275,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .and(warp::body::json())
         .and_then(get_ice_server_config_handler);
 
-    // 处理未匹配的请求
-    // let not_found = warp::any()
-    //     .map(|| {
-    //         let msg = "❌ Route not found";
-    //         warp::reply::with_status(msg, StatusCode::NOT_FOUND)
-    //     });
     use warp::Reply;
 
     let not_found = warp::any()
