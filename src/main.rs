@@ -227,8 +227,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 全局请求日志
     let log = warp::log::custom(|info| {
+        // println!(
+        //     "[{}] {} {} -> {}\nHeaders: {:#?}",  // 修改为 {:#?} 美化打印
+        //     chrono::Local::now().format("%T%.3f"),
+        //     info.method(),
+        //     info.path(),
+        //     info.status(),
+        //     info.request_headers() // 现在会漂亮地打印所有头信息
+        // );
         println!(
-            "[{}] {} {} ->->-> {}\n",
+            "[{}] {} {} -> {}\n",  // 修改为 {:#?} 美化打印
             chrono::Local::now().format("%T%.3f"),
             info.method(),
             info.path(),
@@ -249,12 +257,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             })
         });
 
-    // 修改describe_channel路由
+    // // 修改describe_channel路由
+    // let describe_channel = warp::path!("describeSignalingChannel")
+    //     .and(warp::post())
+    //     .and(with_state(state.clone()))
+    //     .and(warp::body::json())  // 直接使用warp::body::json()
+    //     .and_then(describe_channel_handler);
+
     let describe_channel = warp::path!("describeSignalingChannel")
-        .and(warp::post())
-        .and(with_state(state.clone()))
-        .and(warp::body::json())  // 直接使用warp::body::json()
-        .and_then(describe_channel_handler);
+    .and(warp::post())
+    .and(with_state(state.clone()))  // 1. 状态参数在前
+    .and(warp::body::bytes())       // 2. 请求体在后
+    .and_then(|state: ChannelState, body: Bytes| async move {  // 参数顺序必须匹配
+        // 打印请求体
+        println!("📦 请求体内容: {}", String::from_utf8_lossy(&body));
+        
+        // 处理请求
+        match serde_json::from_slice::<DescribeSignalingChannelRequest>(&body) {
+            Ok(req) => describe_channel_handler(state, req).await,
+            Err(e) => {
+                eprintln!("❌ Failed to parse request body: {}", e);
+                Err(warp::reject::custom(BodyDeserializeError))
+            }
+        }
+    });
 
     // 修改create_signaling_channel路由
     let create_signaling_channel = warp::path!("createSignalingChannel")
