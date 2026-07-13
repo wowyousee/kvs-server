@@ -141,9 +141,11 @@ struct GetIceServerConfigResponse {
 #[derive(Debug, Serialize, Deserialize)]
 struct IncomingSignalingMessage {
     action: String,  // ICE_CANDIDATE, SDP_OFFER, SDP_ANSWER
-    #[serde(rename = "RecipientClientId")]
-    recipient_client_id: String,
-    #[serde(rename = "MessagePayload")]
+    #[serde(alias = "senderClientId", alias = "SenderClientId")]
+    sender_client_id: Option<String>,
+    #[serde(alias = "recipientClientId", alias = "RecipientClientId")]
+    recipient_client_id: Option<String>,
+    #[serde(alias = "messagePayload", alias = "MessagePayload")]
     message_payload: String,
     #[serde(rename = "IceServerList")]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -688,14 +690,14 @@ async fn get_ice_server_config_handler(
     let response = GetIceServerConfigResponse {
         ice_servers: vec![
             IceServer {
-                password: "bWV0YXJ0Yw==".to_string(),
+                password: "metartc".to_string(),//bWV0YXJ0Yw==
                 ttl: 300,
                 uris: vec![
                     "turn:118.89.125.49:3478?transport=udp".to_string(),
                     "turns:118.89.125.49:3478?transport=udp".to_string(),
                     "turns:118.89.125.49:3478?transport=tcp".to_string(),
                 ],
-                username: "bWV0YXJ0Yw==".to_string(),
+                username: "metartc".to_string(),//bWV0YXJ0Yw==
             },
         ],
     };
